@@ -106,7 +106,8 @@ struct shell_surface {
 	int32_t last_width, last_height;
 
 	struct desktop_shell *shell;
-
+	int desktop_bottom_flag;
+	bool desktop_bottom_flag_inited;
 	struct wl_list children_list;
 	struct wl_list children_link;
 
@@ -1881,6 +1882,54 @@ shell_surface_update_child_surface_layers (struct shell_surface *shsurf)
 	weston_desktop_surface_propagate_layer(shsurf->desktop_surface);
 }
 
+static const char *layer_name_from_pos(uint32_t pos)
+{
+    switch (pos) {
+    case WESTON_LAYER_POSITION_HIDDEN:     return "HIDDEN";
+    case WESTON_LAYER_POSITION_BACKGROUND: return "BACKGROUND";
+    case WESTON_LAYER_POSITION_BOTTOM_UI:  return "BOTTOM_UI";
+    case WESTON_LAYER_POSITION_NORMAL:     return "NORMAL";
+    case WESTON_LAYER_POSITION_UI:         return "UI";
+    case WESTON_LAYER_POSITION_FULLSCREEN: return "FULLSCREEN";
+    case WESTON_LAYER_POSITION_TOP_UI:     return "TOP_UI";
+    case WESTON_LAYER_POSITION_LOCK:       return "LOCK";
+    case WESTON_LAYER_POSITION_CURSOR:     return "CURSOR";
+    case WESTON_LAYER_POSITION_FADE:       return "FADE";
+    default:                               return "UNKNOWN";
+    }
+}
+
+static bool
+has_same_browser_app_id_in_layer_except_self(struct shell_surface *self,
+                                             struct weston_layer_entry *L)
+{
+    struct weston_view *view;
+
+    wl_list_for_each(view, &L->link, layer_link.link) {
+        struct shell_surface *other;
+        const char *other_app_id;
+
+        if (view == self->view)
+            continue;
+
+        if (!view->surface)
+            continue;
+
+        other = get_shell_surface(view->surface);
+        if (!other || !other->desktop_surface)
+            continue;
+
+        other_app_id =
+            weston_desktop_surface_get_app_id(other->desktop_surface);
+
+        if (other_app_id &&
+            strcmp(other_app_id, "desktop-shell-weston-browser") == 0)
+            return true;
+    }
+
+    return false;
+}
+
 /* Update the surface’s layer. Mark both the old and new views as having dirty
  * geometry to ensure the changes are redrawn.
  *
@@ -1889,6 +1938,41 @@ shell_surface_update_child_surface_layers (struct shell_surface *shsurf)
 static void
 shell_surface_update_layer(struct shell_surface *shsurf)
 {
+	const char *app_id =
+    weston_desktop_surface_get_app_id(shsurf->desktop_surface);
+	weston_log("shell_surface_update_layer() : app_id=%s\n", app_id);
+	if (app_id && strcmp(app_id, "desktop-shell-weston-browser") == 0) {
+		weston_log("---------------- desktop-shell-weston-browser--------------------\n");
+		struct workspace *ws = get_current_workspace(shsurf->shell);
+		struct weston_layer_entry *L = &ws->layer.view_list;  // NORMAL 层
+
+	    if (!shsurf->desktop_bottom_flag_inited) {
+			if (has_same_browser_app_id_in_layer_except_self(shsurf, L)){
+					shsurf->desktop_bottom_flag = 0;
+			}else{
+					shsurf->desktop_bottom_flag = 1;
+			}
+			shsurf->desktop_bottom_flag_inited = true;
+		}
+
+		if (shsurf->desktop_bottom_flag == 1) {
+			weston_view_geometry_dirty(shsurf->view);
+			weston_layer_entry_remove(&shsurf->view->layer_link);
+		
+			/* 先让 Weston 设好 layer 指针（可选，但稳妥） */
+			weston_layer_entry_insert(L, &shsurf->view->layer_link);
+		
+			/* 关键：把节点移到“尾部”= 最先被绘制 = 同层最底 */
+			wl_list_remove(&shsurf->view->layer_link.link);
+			wl_list_insert(L->link.prev, &shsurf->view->layer_link.link);
+		
+			weston_view_geometry_dirty(shsurf->view);
+			weston_surface_damage(
+				weston_desktop_surface_get_surface(shsurf->desktop_surface));
+			shell_surface_update_child_surface_layers(shsurf);
+			return;
+		 }
+	}
 	struct weston_surface *surface =
 		weston_desktop_surface_get_surface(shsurf->desktop_surface);
 	struct weston_layer_entry *new_layer_link;
@@ -3762,10 +3846,27 @@ static struct shell_surface *get_last_child(struct shell_surface *shsurf)
 	return NULL;
 }
 
+static void dump_normal_layer(struct desktop_shell *shell)
+{
+    struct workspace *ws = get_current_workspace(shell);
+    struct weston_layer_entry *e;
+    int idx = 0;
+    wl_list_for_each(e, &ws->layer.view_list.link, link) {
+        struct weston_view *v = container_of(e, struct weston_view, layer_link);
+        struct shell_surface *s = get_shell_surface(v->surface);
+        const char *id = (s && s->desktop_surface)
+            ? weston_desktop_surface_get_app_id(s->desktop_surface)
+            : "(null)";
+        weston_log("[NORMAL #%d] %s\n", idx++, id);
+    }
+}
+
 void
 activate(struct desktop_shell *shell, struct weston_view *view,
 	 struct weston_seat *seat, uint32_t flags)
 {
+	weston_log("[DEBUG BEFORE ACTIVATE]\n");
+	dump_normal_layer(shell);
 	struct weston_surface *es = view->surface;
 	struct weston_surface *main_surface;
 	struct focus_state *state;
@@ -3774,10 +3875,34 @@ activate(struct desktop_shell *shell, struct weston_view *view,
 	struct shell_surface *shsurf, *shsurf_child;
 	struct shell_seat *shseat = get_shell_seat(seat);
 
+
 	main_surface = weston_surface_get_main_surface(es);
 	shsurf = get_shell_surface(main_surface);
 	assert(shsurf);
-
+	const char *app_id =
+    weston_desktop_surface_get_app_id(shsurf->desktop_surface);
+	bool found = false;
+	struct weston_layer *layer;
+	wl_list_for_each(layer, &shell->compositor->layer_list, link) {
+		struct weston_layer_entry *entry;
+		wl_list_for_each(entry, &layer->view_list.link, link) {
+			if (entry == &view->layer_link) {
+				weston_log("[CLICK] app_id=%s → layer=%s (0x%08x)\n",
+						   app_id ? app_id : "(null)",
+						   layer_name_from_pos((uint32_t)layer->position),
+						   (uint32_t)layer->position);
+				found = true;
+				break;
+			}
+		}
+		if (found){
+			break;
+		}
+	}
+	if (!found){
+		weston_log("[CLICK] app_id=%s → layer=(not found)\n",
+				   app_id ? app_id : "(null)");
+		}
 	shsurf_child = get_last_child(shsurf);
 	if (shsurf_child) {
 		/* Activate last xdg child instead of parent. */
@@ -3822,6 +3947,8 @@ activate(struct desktop_shell *shell, struct weston_view *view,
 		ws = get_current_workspace(shell);
 		animate_focus_change(shell, ws, get_default_view(old_es), get_default_view(es));
 	}
+	weston_log("[DEBUG AFTER ACTIVATE]\n");
+	dump_normal_layer(shell);
 }
 
 /* no-op func for checking black surface */
